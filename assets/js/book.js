@@ -60,7 +60,7 @@
   });
   display.querySelectorAll('input[type="radio"]').forEach(function (input) {
     var name = input.name;
-    input.checked = input.value === (settings[name] || "");
+    input.checked = input.value === (settings[name] || (name === "font" ? "latex" : ""));
     input.addEventListener("change", function () {
       settings[name] = input.value;
       store.set("display", settings);
@@ -87,6 +87,11 @@
     }
     if (panel === toc) keepPlace(apply); else apply();
   }
+  /* Thanh mục lục bắt đầu từ chương 1: cuộn lên bìa thì nó trôi xuống theo, không đè lên bìa */
+  var firstPage = document.querySelector(".chapter");
+  function placeToc() {
+    toc.style.top = Math.max(bar.offsetHeight, firstPage.getBoundingClientRect().top) + "px";
+  }
   function reveal(panel, el) {
     if (!el || panel.hidden) return;
     var a = el.getBoundingClientRect(), b = panel.getBoundingClientRect();
@@ -95,7 +100,13 @@
   }
   tocButton.addEventListener("click", function () {
     toggle(display, displayButton, false);
+    /* Còn ở bìa hay trang mục lục thì chưa có chỗ cho thanh bên: đưa đến mục lục toàn sách */
+    if (firstPage.getBoundingClientRect().top > window.innerHeight / 2) {
+      $("contents").scrollIntoView();
+      return;
+    }
     toggle(toc, tocButton, toc.hidden);
+    placeToc();
     reveal(toc, toc.querySelector(".sections [aria-current]") || toc.querySelector("[aria-current]"));
   });
   displayButton.addEventListener("click", function () {
@@ -259,6 +270,7 @@
   }
   function update() {
     ticking = false;
+    placeToc();
     body.classList.toggle("on-cover", window.scrollY < cover.offsetHeight - bar.offsetHeight);
     var line = window.innerHeight * 0.3;
     var page = pages[lastAbove(pages, line)] || null;
@@ -273,6 +285,7 @@
     if (!ticking) { ticking = true; requestAnimationFrame(update); }
   }, { passive: true });
   window.addEventListener("resize", closePeek);
+  window.addEventListener("resize", placeToc);
 
   /* In ra giấy thì mở hết tài liệu tham khảo */
   window.addEventListener("beforeprint", function () {
@@ -292,3 +305,91 @@
     });
   });
 })();
+
+/* Sơ đồ vẽ sẵn cho chữ tiếng Anh: chỉnh những nhãn tiếng Việt bị tràn ô hoặc đè nhau. */
+/* Đo lại mỗi khi có phông mới tải xong, vì bề rộng chữ phụ thuộc vào phông. */
+function fitDiagrams() {
+  document.querySelectorAll("svg.ltx_picture").forEach(svg => {
+    svg.querySelectorAll(".ltx_foreignobject_content").forEach(el => el.removeAttribute("style"));
+    fitDiagram(svg);
+  });
+}
+addEventListener("load", () => document.fonts.ready.then(fitDiagrams));
+document.fonts.addEventListener("loadingdone", fitDiagrams);
+
+function fitDiagram(svg) {
+  const ctm = svg.getScreenCTM();
+  if (!ctm) return;
+  const inverse = ctm.inverse();
+  const rect = el => {
+    const b = el.getBoundingClientRect();
+    const a = new DOMPoint(b.left, b.top).matrixTransform(inverse);
+    const c = new DOMPoint(b.right, b.bottom).matrixTransform(inverse);
+    return { x: a.x, y: a.y, w: c.x - a.x, h: c.y - a.y, cx: (a.x + c.x) / 2, cy: (a.y + c.y) / 2 };
+  };
+  const boxes = [...svg.querySelectorAll("path, rect")].map(rect).filter(b => b.w > 30 && b.h > 14 && b.h < 140);
+  const labels = [...svg.querySelectorAll("foreignObject")].map(fo => {
+    const el = fo.querySelector(".ltx_foreignobject_content");
+    if (!el || !el.textContent.trim()) return null;
+    const r = rect(el), width = +fo.getAttribute("width") || r.w, px = r.x + Math.min(width, r.w) / 2;
+    const box = boxes.filter(b => px > b.x && px < b.x + b.w && r.cy > b.y && r.cy < b.y + b.h)
+      .sort((a, b) => a.w * a.h - b.w * b.h)[0];
+    return { el, r, width, box, size: parseFloat(getComputedStyle(el).fontSize), upright: r.h < r.w * 2 };
+  }).filter(Boolean);
+
+  const move = (l, dx, dy) => {
+    const s = getComputedStyle(l.el);
+    l.el.style.marginLeft = parseFloat(s.marginLeft) + dx + "px";
+    l.el.style.marginTop = parseFloat(s.marginTop) + dy + "px";
+  };
+
+  // Đoạn văn dài trong một khung lớn: cho xuống dòng.
+  const prose = labels.filter(l => l.width > 200 && (l.r.w > l.width || (l.box && l.r.x + l.r.w > l.box.x + l.box.w - 8)));
+  prose.forEach(l => Object.assign(l.el.style, { whiteSpace: "normal", width: l.width - 2 * Math.max(0, l.r.x - (l.box ? l.box.x : l.r.x)) + "px", lineHeight: "1.45", marginTop: "0" }));
+
+  const spills = l => l.box && !prose.includes(l) && (l.r.x < l.box.x + 2 || l.r.x + l.r.w > l.box.x + l.box.w - 2);
+  const stacked = (a, b) => a.upright && b.upright && Math.abs(a.r.cy - b.r.cy) > 2 && Math.abs(a.r.cy - b.r.cy) < 11 &&
+    a.r.x < b.r.x + b.r.w && b.r.x < a.r.x + a.r.w;
+  const inline = (a, b) => Math.abs(a.r.cy - b.r.cy) <= 2 && a.r.x < b.r.x && a.r.x + a.r.w > b.r.x + 1;
+  const crowded = prose.length || labels.some(a => spills(a) || labels.some(b => stacked(a, b) || inline(a, b)));
+  if (!crowded) return;
+
+  // Nhãn đứng ngoài nhưng chạy lấn vào ô bên phải: thu nhỏ cho vừa chỗ trống.
+  const room = l => Math.min(...boxes.filter(b => b !== l.box && b.x > l.r.x + l.r.w / 2 && b.x < l.r.x + l.r.w &&
+    l.r.cy > b.y && l.r.cy < b.y + b.h).map(b => b.x - 5 - l.r.x));
+  const bad = new Set(labels.filter(spills).map(l => l.box));
+  labels.forEach(l => {
+    if (prose.includes(l)) return;
+    // Nhãn đứng dọc phải ngắn để không chạm ô phía trên.
+    let size = l.upright ? Math.min(l.size, 10.4) : 8;
+    const natural = l.r.w * size / l.size;
+    if (bad.has(l.box)) size *= Math.min(1, (l.box.w - 6) / natural);
+    if (!l.box && room(l) < natural) size *= room(l) / natural;
+    l.el.style.fontSize = size + "px";
+  });
+  labels.forEach(l => {
+    const before = l.r;
+    l.r = rect(l.el);
+    if (prose.includes(l)) return;
+    const dx = bad.has(l.box) ? l.box.cx - l.r.cx : l.upright ? (room(before && { ...l, r: before }) < before.w ? before.x - l.r.x : 0) : before.cx - l.r.cx;
+    if (dx) { move(l, dx, 0); l.r = rect(l.el); }
+  });
+
+  // Giãn các dòng chữ còn chồng lên nhau.
+  const lines = labels.filter(l => l.upright).sort((a, b) => a.r.cy - b.r.cy);
+  lines.forEach((a, i) => lines.slice(i + 1).forEach(b => {
+    const gap = b.r.cy - a.r.cy;
+    if (gap > 2 && gap < 11.5 && a.r.x < b.r.x + b.r.w && b.r.x < a.r.x + a.r.w) {
+      const push = (11.5 - gap) / 2;
+      move(a, 0, -push); move(b, 0, push);
+      a.r.cy -= push; b.r.cy += push;
+    }
+  }));
+
+  // Hai đoạn trên cùng một dòng: đo lại rồi đẩy đoạn sau sang phải.
+  lines.forEach(left => lines.forEach(right => {
+    const a = rect(left.el), b = rect(right.el);
+    const over = a.x + a.w - b.x;
+    if (left !== right && Math.abs(a.cy - b.cy) <= 2 && a.x < b.x && over > 1) move(right, over + 2, 0);
+  }));
+}
